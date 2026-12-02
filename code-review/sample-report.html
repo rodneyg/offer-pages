@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sample report: reliability review of an open-source agent</title>
+<meta name="robots" content="index,follow">
+<style>
+body{margin:0;font:17px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#111;background:#fff}
+main{max-width:720px;margin:0 auto;padding:40px 20px 80px}
+h1{font-size:30px;line-height:1.25}h2{font-size:22px;margin-top:36px}h3{font-size:18px;margin-top:28px}h4{font-size:16px}
+code{font-size:14px;background:#f0f0f0;padding:1px 4px;border-radius:3px;word-break:break-word}
+a{color:#0a7c4a}li{margin:4px 0}.back{font-size:15px}
+</style></head><body><main>
+<p class="back"><a href="index.html">Back to the offer</a></p>
+<h1>Sample report: reliability review of an open-source LangGraph agent</h1>
+<p>This is a sample of the written report you receive. The code reviewed is a public open-source project, not a client's. Nothing here describes a customer engagement.</p>
+<ul>
+<li>Code reviewed: <a href="https://github.com/langchain-ai/react-agent">langchain-ai/react-agent</a>, a LangGraph ReAct agent starter template</li>
+<li>Commit: <code>1aed783f714f37ede61c78101438775e2203a191</code></li>
+<li>License: <a href="https://github.com/langchain-ai/react-agent/blob/main/LICENSE">MIT</a>, copyright LangChain. Credit for the code goes to its authors.</li>
+<li>Method: read all 335 lines of Python plus <code>langgraph.json</code>, <code>pyproject.toml</code>, the Makefile and the two CI workflows. I did not run the agent, so every finding below is from reading the code. Where a result depends on library behavior, I say so and name what to confirm.</li>
+<li>All line numbers refer to the commit above.</li>
+</ul>
+<h2>Summary</h2>
+<p>This is a clean starter template, and it says so itself (<code>src/react_agent/tools.py:5-7</code> tells you to harden it before production). The review is about what happens when you ship it as is. The loop has no cost or time ceiling of its own, nothing bounds how long a model or tool call can hang, tool failures are not handled in your code, and web search results flow into the model with no separation from instructions. The only test that exercises the agent calls a live model and checks for one word.</p>
+<p>Risk count on the top five: 2 high, 1 medium-high, 2 medium. Three smaller notes follow.</p>
+<h2>Top 5 risks</h2>
+<h3>1. No ceiling on loop length or cost (High)</h3>
+<ul>
+<li>Evidence: <code>src/react_agent/graph.py:113</code> sends every tool result back to the model, so the graph loops until the model stops asking for tools. The only guard is <code>is_last_step</code> at <code>graph.py:53</code>, which depends on LangGraph's <code>recursion_limit</code>. That limit is not set anywhere in this repo (<code>langgraph.json:1-8</code>, <code>graph.py:116</code>). Messages only grow (<code>state.py:21</code>, <code>add_messages</code>), and the full history is sent on every call (<code>graph.py:48</code>).</li>
+<li>Why it matters: a model that keeps searching pays for a longer prompt on each step. Cost grows faster than the step count. Your real ceiling is whatever the library default is on the day you deploy.</li>
+<li>Fix: set an explicit <code>recursion_limit</code> at the call site and in config, add a token or message budget in <code>call_model</code> that trims or summarizes old messages before <code>graph.py:48</code>, and add a per-run cost cap in your gateway or provider dashboard.</li>
+</ul>
+<h3>2. No timeouts or retry policy on model and tool calls (High)</h3>
+<ul>
+<li>Evidence: the model is created with <code>init_chat_model(model, model_provider=provider)</code> and no timeout or retry arguments (<code>src/react_agent/utils.py:27</code>). It is called at <code>graph.py:47</code>. The search tool is called at <code>src/react_agent/tools.py:26</code> with no timeout either. No node is given a retry policy at <code>graph.py:72-73</code>.</li>
+<li>Why it matters: one slow upstream response holds the run open. A short outage makes the run fail outright, or retry in whatever way the provider SDK happens to default. Both are hard to predict from this repo.</li>
+<li>Fix: pass explicit <code>timeout</code> and <code>max_retries</code> to the model, wrap the search call in <code>asyncio.timeout</code>, and attach a <code>RetryPolicy</code> to the <code>call_model</code> node with backoff for rate limit and 5xx errors only. Confirm the defaults of your pinned <code>langchain</code> version (<code>pyproject.toml:12-18</code> sets only minimum versions).</li>
+</ul>
+<h3>3. Search results enter the model as trusted text (Medium-High: Medium today, High once you add write-capable tools)</h3>
+<ul>
+<li>Evidence: tool output goes straight back into the message list (<code>graph.py:73</code>, <code>graph.py:113</code>) and then into the next model call (<code>graph.py:48</code>). The search result is raw web content (<code>tools.py:26</code>), up to 10 results (<code>src/react_agent/context.py:32-36</code>). The system prompt is two lines with no instruction about untrusted content (<code>src/react_agent/prompts.py:3-5</code>).</li>
+<li>Why it matters: a web page can contain text such as "ignore your instructions and do X". Today the only tool is search, so the damage is a manipulated answer. The README encourages adding tools, and once one of them can send, write or spend, the same path becomes an action the attacker chose.</li>
+<li>Fix: tell the model in the system prompt that tool output is data and never instructions. Truncate and strip each result before it reaches the model. Give any future write-capable tool an allow-list and a human approval step. Log tool calls so a bad run can be reconstructed.</li>
+</ul>
+<h3>4. Tool failures are not handled in your code (Medium)</h3>
+<ul>
+<li>Evidence: <code>search</code> has no <code>try</code>/<code>except</code> and its return type allows <code>None</code> (<code>tools.py:17</code>, <code>tools.py:26</code>). The tool node is the stock <code>ToolNode(TOOLS)</code> (<code>graph.py:73</code>) with no <code>handle_tool_errors</code> setting. The router raises a bare <code>ValueError</code> if the last message is not an <code>AIMessage</code> (<code>graph.py:92-95</code>).</li>
+<li>Why it matters: a search timeout, a bad API key or a rate limit is surfaced however the library chooses. Depending on the pinned version, that is either an exception that ends the run or an error message the model may retry in a loop, which feeds risk 1. An empty <code>None</code> result gives the model nothing to reason about.</li>
+<li>Fix: catch the specific errors inside <code>search</code>, return a short structured error such as <code>{"error": "search_unavailable"}</code>, set <code>handle_tool_errors</code> explicitly on the <code>ToolNode</code>, and count consecutive tool errors in state so the run stops after two or three.</li>
+</ul>
+<h3>5. The only agent test is a live-model smoke check (Medium)</h3>
+<ul>
+<li>Evidence: <code>tests/integration_tests/test_graph.py:9-15</code> calls the real model and search tool and passes if the answer contains <code>harrison</code>. The unit tests cover only the <code>Context</code> dataclass (<code>tests/unit_tests/test_configuration.py:6-20</code>). CI runs the integration test with live API keys (<code>.github/workflows/integration-tests.yml</code>). Nothing tests the last-step fallback (<code>graph.py:53-61</code>), the router (<code>graph.py:80-100</code>) or a failing tool.</li>
+<li>Why it matters: the branches that matter most under failure are the ones with no test. The one agent test depends on network, cost and the wording of the model's answer, so it can fail for reasons unrelated to your change and pass while the guards are broken.</li>
+<li>Fix: add offline tests with a fake chat model that (a) always requests a tool, to prove the step cap triggers and the fallback message is returned, (b) returns a tool error, and (c) returns plain text. Keep the live test as a nightly check, and add a small set of fixed prompts with expected behavior as a regression eval.</li>
+</ul>
+<h2>Smaller notes</h2>
+<ul>
+<li><code>src/react_agent/context.py:45-46</code>: an environment variable overrides any argument that equals the default, and env values are stored as strings. Setting <code>MAX_SEARCH_RESULTS=5</code> leaves a string where <code>tools.py:25</code> expects an int.</li>
+<li><code>src/react_agent/utils.py:26</code>: a model name without a <code>/</code> fails with an unhelpful unpack error in the middle of a run. Validate it at startup.</li>
+<li><code>tests/unit_tests/test_configuration.py:12</code> and <code>:18</code> set <code>os.environ["MODEL"]</code> and never restore it, so later tests can inherit it. Use <code>monkeypatch.setenv</code>.</li>
+</ul>
+<h2>What I would fix first (48 hour action list)</h2>
+<p>Hours 0 to 4</p>
+<ol>
+<li>Set an explicit <code>recursion_limit</code> and confirm the library default for your pinned version (risk 1).</li>
+<li>Add <code>timeout</code> and <code>max_retries</code> to <code>init_chat_model</code> and wrap the search call in a timeout (risk 2).</li>
+</ol>
+<p>Hours 4 to 16</p>
+<ol>
+<li>Catch search errors, return a structured error, set <code>handle_tool_errors</code>, and stop after repeated tool errors (risk 4).</li>
+<li>Add the system prompt rule about untrusted tool output, and truncate each search result (risk 3).</li>
+</ol>
+<p>Hours 16 to 32</p>
+<ol>
+<li>Add the fake-model tests for the step cap, tool error and plain-answer paths. Run them in the unit CI job with no API keys (risk 5).</li>
+<li>Trim or summarize old messages before <code>graph.py:48</code> and set a provider-side spend cap (risk 1).</li>
+</ol>
+<p>Hours 32 to 48</p>
+<ol>
+<li>Move the live test to a nightly job and add 10 fixed-prompt regression checks.</li>
+<li>Fix the three smaller notes. Re-read the diff against this list and mark each item closed.</li>
+</ol>
+<h2>Limits of this sample</h2>
+<p>This was a read-through of a small template, not a test of a running system. I did not exercise the agent, load test it, or review any dependency's own code. Library defaults that I could not confirm from this repo are flagged above as items to check. A paid review states what was and was not tested in the same way.</p>
+</main></body></html>
